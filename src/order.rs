@@ -212,12 +212,18 @@ pub(crate) fn require_backed(e: &Env, owner: &Address, asset: &Address, amount: 
 }
 
 /// Check `destination` can receive `asset`. A Stellar asset answers `authorized` and fails it for a
-/// missing trustline; a custom token is assumed to accept
+/// missing trustline; a custom token without `authorized` is assumed to accept
 pub(crate) fn can_receive(e: &Env, asset: &Address, destination: &Address) -> bool {
     match token::StellarAssetClient::new(e, asset).try_authorized(destination) {
         Ok(Ok(authorized)) => authorized,
         Err(Ok(err)) if err.is_type(ScErrorType::Contract) => false,
-        _ => true,
+        //a missing `authorized` and a token the host refuses to call (already on the call stack)
+        //give the same error; the token without `authorized` answers `balance`, the other one fails
+        //the call - neither accepted without a check nor blamed on the destination
+        _ => {
+            token::Client::new(e, asset).balance(destination);
+            true
+        }
     }
 }
 
