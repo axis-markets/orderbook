@@ -1,6 +1,7 @@
 use super::setup::{
-    actor, assert_no_custody, balance, fake_asset, fund, list_asset, no_orders, open_market,
-    register_axis, setup_oracle, setup_test, store_order, trade, try_trade, UNIT_PRICE,
+    actor, assert_no_custody, balance, eur_book, fake_asset, fund, list_asset, no_orders,
+    open_market, order_update, register_axis, setup_oracle, setup_test, store_order, trade,
+    try_trade, update_one, UNIT_PRICE,
 };
 use crate::math::MIN_PRICE;
 use crate::order::{order_id as derive_order_id, OrderKind, TradeDirection};
@@ -381,4 +382,58 @@ fn test_sell_against_a_very_cheap_order() {
     assert_eq!(balance(&e, &usd, &taker), taker_amount - 1);
     assert_eq!(balance(&e, &eur, &taker), order_amount);
     assert_eq!(balance(&e, &usd, &maker), 1);
+}
+
+/// The price limit of a trade that pays up to 2 USD per EUR
+fn up_to_2_usd(direction: &TradeDirection) -> i128 {
+    match direction {
+        TradeDirection::Sell => PRECISION / 2,
+        TradeDirection::Buy => 2 * PRECISION,
+    }
+}
+
+#[test]
+fn test_trade_fills_the_best_price_first_whatever_the_listed_order() {
+    // 1000 EUR at 2 USD listed ahead of 1000 EUR at 1 USD, both within the limit: the cheap order
+    // covers the whole trade
+    for direction in [TradeDirection::Sell, TradeDirection::Buy] {
+        for kind in [OrderKind::Limit, OrderKind::Fill, OrderKind::FillOrKill] {
+            let (e, trader, _, usd, eur) = setup_test();
+            let client = AxisClient::new(&e, &register_axis(&e));
+            let book = [(1000, 2 * PRECISION), (1000, PRECISION)];
+            let (_, ids) = eur_book(&client, &trader, &usd, &eur, &book);
+            let price = up_to_2_usd(&direction);
+
+            let direction = direction.clone();
+            let res = trade(
+                &client, direction, kind, &trader, 1000, &usd, &eur, price, &ids,
+            );
+            assert_eq!(res, (1000, 1000, None));
+            assert_eq!(client.order(&ids.get_unchecked(0)).unwrap().amount, 1000);
+            assert!(client.order(&ids.get_unchecked(1)).is_none());
+            assert_no_custody(&e, &client.address, &[&usd, &eur]);
+        }
+    }
+}
+
+#[test]
+fn test_trade_passes_over_an_order_repriced_within_the_limit() {
+    // The best order of the quote, 1000 EUR at 0.9 USD, is repriced to 1.5 USD while the trade is
+    // signed. That is still within the limit, but the deep order at 1 USD has room for the trade
+    for direction in [TradeDirection::Sell, TradeDirection::Buy] {
+        let (e, trader, _, usd, eur) = setup_test();
+        let client = AxisClient::new(&e, &register_axis(&e));
+        let book = [(1000, 9 * PRECISION / 10), (50_000, PRECISION)];
+        let (makers, ids) = eur_book(&client, &trader, &usd, &eur, &book);
+        let repriced = order_update(ids.get_unchecked(0), 1000, 3 * PRECISION / 2);
+        update_one(&client, &makers.get_unchecked(0), repriced);
+        let price = up_to_2_usd(&direction);
+
+        let fill = OrderKind::Fill;
+        let res = trade(
+            &client, direction, fill, &trader, 10_000, &usd, &eur, price, &ids,
+        );
+        assert_eq!(res, (10_000, 10_000, None));
+        assert_eq!(balance(&e, &usd, &makers.get_unchecked(0)), 0);
+    }
 }

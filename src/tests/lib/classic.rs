@@ -376,6 +376,45 @@ fn test_taker_without_a_trustline_for_the_bought_asset_is_rejected() {
 }
 
 #[test]
+fn test_swap_trader_who_cannot_receive_the_last_asset_is_rejected() {
+    // a missing and an unauthorized trustline for the asset the route ends in: the swap fails
+    // with its own code before anything moves, not with the error of the last transfer
+    let (e, axis, admin) = setup();
+    let client = AxisClient::new(&e, &axis);
+    let (usd, eur) = (credit(&e, &admin), credit(&e, &admin));
+    let maker = classic_trader(&e, &axis, &eur, 10000, &usd);
+    let trader = classic_account(&e, 100 * XLM, 1);
+    set_line(&e, &trader, &usd, line(10000));
+    approve(&e, &usd.address, &axis, &trader, i128::MAX);
+    let id = store_order(&client, &maker, 1000, &eur.address, &usd.address, PRECISION);
+    let path = Vec::from_array(
+        &e,
+        [TradeStep {
+            asset: eur.address.clone(),
+            orders: Vec::from_array(&e, [id]),
+        }],
+    );
+    let swap = |direction: TradeDirection| {
+        client.try_swap(&direction, &trader, &usd.address, &400, &400, &path, &None)
+    };
+
+    assert_eq!(code(swap(TradeDirection::Sell)), Some(708));
+    assert_eq!(code(swap(TradeDirection::Buy)), Some(708));
+    let unauthorized = Line {
+        flags: 0,
+        ..line(0)
+    };
+    set_line(&e, &trader, &eur, unauthorized);
+    assert_eq!(code(swap(TradeDirection::Sell)), Some(708));
+    assert_eq!(client.order(&id).unwrap().amount, 1000);
+    assert_eq!(balance(&e, &usd.address, &trader), 10000);
+
+    set_line(&e, &trader, &eur, line(0));
+    assert_eq!(swap(TradeDirection::Sell), Ok(Ok((400, 400))));
+    assert_eq!(balance(&e, &eur.address, &trader), 400);
+}
+
+#[test]
 fn test_maker_without_a_trustline_for_the_payment_is_skipped() {
     // the maker closed the trustline for the asset the order buys
     let (e, axis, admin) = setup();

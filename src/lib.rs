@@ -100,7 +100,7 @@ impl Axis {
     /// * `selling` - Token address sent by trader
     /// * `buying` - Token address received by trader
     /// * `price` - Price limit: minimum `buying` per 1 `selling` for `Sell` orders or maximum `selling` per 1 `buying` for `Buy` orders
-    /// * `orders` - Optional list of order IDs to match before creating the order on-chain
+    /// * `orders` - Optional list of order IDs to match before creating the order on-chain, filled best price first
     /// * `nonce` - Client-chosen nonce for the id of the order created for the remainder
     /// * `expires` - Expiration timestamp of the order created for the remainder (0 = no
     ///   expiration), checked for `Limit` trades only
@@ -176,8 +176,9 @@ impl Axis {
             trader.clone(),
             Settlement::Lenient,
         );
-        //match the supplied orders
+        //match the supplied orders, best price first
         if !orders.is_empty() {
+            let orders = orderbook::sort_by_price(&e, &orders, &selling, &buying);
             let max_exec_price = orderbook::get_price_threshold(&e, &direction, price);
             orderbook::match_orders(
                 &e,
@@ -368,7 +369,7 @@ impl Axis {
     ///  # Arguments
     /// * `trader` - Trader address
     /// * `taker_order_id` - ID of the order that serves as a taker
-    /// * `orders` - List of order IDs to match against
+    /// * `orders` - List of order IDs to match against, filled best price first
     ///
     /// # Returns
     ///
@@ -415,9 +416,10 @@ impl Axis {
     ///
     /// If the contract is frozen
     /// If `path` is empty or an amount is not positive
+    /// If the trader cannot receive the last asset of the path (`CannotReceive`)
     /// If the contract cannot hold an asset of the path (`IntermediaryCannotReceive`)
     /// If the route cannot satisfy the selling/buying amount (`NotFilled`)
-    /// If the trader cannot pay for the fills, or cannot receive `buying`
+    /// If the trader cannot pay for the fills
     #[allow(clippy::too_many_arguments)]
     pub fn swap(
         e: Env,
@@ -442,13 +444,24 @@ impl Axis {
         }
 
         let axis = e.current_contract_address();
-        //every hop's asset passes through the contract, the trader gets the last one in one transfer:
-        //an asset requiring issuer authorization cannot be routed until the issuer authorizes the contract
-        for i in 0..hops {
-            if !order::can_receive(&e, &path.get(i).unwrap().asset, &axis) {
+        let dest_asset = path.last_unchecked().asset;
+        //the trader gets the last hop's asset with a plain transfer at the end
+        order::require_can_receive(&e, &dest_asset, &trader);
+        //the route with the orders of every hop sorted by price: hops have no price limit, so an
+        //order repriced after the quote must not be filled ahead of the better ones
+        let mut sorted: Vec<TradeStep> = Vec::new(&e);
+        let mut hop_selling = selling.clone();
+        for mut step in path.iter() {
+            //every hop's asset passes through the contract: an asset requiring issuer authorization
+            //cannot be routed until the issuer authorizes the contract
+            if !order::can_receive(&e, &step.asset, &axis) {
                 e.panic_with_error(OrderbookError::IntermediaryCannotReceive);
             }
+            step.orders = orderbook::sort_by_price(&e, &step.orders, &hop_selling, &step.asset);
+            hop_selling = step.asset.clone();
+            sorted.push_back(step);
         }
+        let path = sorted;
         let sell_asset = |i: u32| {
             if i == 0 {
                 selling.clone()
@@ -571,7 +584,6 @@ impl Axis {
                 total_bought = bought;
             }
         }
-        let dest_asset = path.get(hops - 1).unwrap().asset;
         events::emit_swap(&e, selling, dest_asset, trader, total_sold, total_bought);
         (total_sold, total_bought)
     }

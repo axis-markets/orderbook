@@ -7,7 +7,7 @@ use soroban_sdk::{contracttype, token, Address, Env, Vec};
 pub struct TradeStep {
     /// Asset to buy at this step
     pub asset: Address,
-    /// Maker order ids to match
+    /// Maker order ids to match, filled best price first
     pub orders: Vec<u128>,
 }
 

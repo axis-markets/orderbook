@@ -1,8 +1,8 @@
 use super::mock_token::{MockToken, MockTokenClient};
 use super::setup::{
     actor, approve, assert_no_custody, assert_trades_match_balances, authorize, balance, balances,
-    code, fake_asset_auth_required, fund, list_asset, no_orders, register_axis, setup_test,
-    store_order, UNIT_PRICE,
+    code, eur_book, fake_asset_auth_required, fund, list_asset, no_orders, register_axis,
+    setup_test, store_order, UNIT_PRICE,
 };
 use crate::events::{OrderSkippedEvent, TradeEvent};
 use crate::{orderbook::PRECISION, AxisClient};
@@ -419,4 +419,27 @@ fn test_crossfill_fails_on_a_maker_who_cannot_be_paid_and_keeps_the_owner_allowa
     assert_eq!(balance(&e, &capped, &owner), 1000);
     assert_eq!(balance(&e, &capped, &good), 1000);
     assert_no_custody(&e, &axis, &[&usd, &capped]);
+}
+
+#[test]
+fn test_crossfill_fills_the_best_price_first_whatever_the_listed_order() {
+    // The taker order sells 1000 USD for at least 0.5 EUR each. 1000 EUR at 2 USD, exactly its
+    // limit, are listed ahead of 1000 EUR at 1 USD. The cheap order takes the whole budget, so the
+    // owner gets the limit and the caller the surplus, which the listed order would leave at zero
+    let (e, owner, _, usd, eur) = setup_test();
+    let client = AxisClient::new(&e, &register_axis(&e));
+    let book = [(1000, 2 * PRECISION), (1000, PRECISION)];
+    let (_, ids) = eur_book(&client, &owner, &usd, &eur, &book);
+    let taker_order = store_order(&client, &owner, 1000, &usd, &eur, PRECISION / 2);
+    let caller = actor(&e);
+
+    assert_eq!(
+        client.crossfill(&caller, &taker_order, &ids),
+        (1000, 1000, 500)
+    );
+    assert_eq!(balance(&e, &eur, &owner), 500);
+    assert_eq!(balance(&e, &eur, &caller), 500);
+    assert_eq!(client.order(&ids.get_unchecked(0)).unwrap().amount, 1000);
+    assert!(client.order(&ids.get_unchecked(1)).is_none());
+    assert_no_custody(&e, &client.address, &[&usd, &eur]);
 }

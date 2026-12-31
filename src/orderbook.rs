@@ -4,7 +4,7 @@ use crate::errors::OrderbookError;
 use crate::events;
 use crate::math::{invert_price_floor, is_dust, mul_div_ceil, mul_div_floor, try_mul_div_ceil};
 use crate::order::{self, load_live_order, load_order, Order, TradeDirection};
-use soroban_sdk::{token, Address, Env, Vec};
+use soroban_sdk::{token, Address, Env, Map, Vec};
 
 pub use crate::math::PRECISION;
 
@@ -14,6 +14,25 @@ pub(crate) fn get_price_threshold(e: &Env, direction: &TradeDirection, max_price
         TradeDirection::Sell => invert_price_floor(e, max_price),
         TradeDirection::Buy => max_price,
     }
+}
+
+/// Sort listed orders by their current price, best for the taker first; equally priced orders keep
+/// the listed order. Orders `match_orders` would pass over (missing, empty, expired, another pair)
+/// are left out
+pub(crate) fn sort_by_price(
+    e: &Env,
+    orders: &Vec<u128>,
+    selling: &Address,
+    buying: &Address,
+) -> Vec<u128> {
+    let now = e.ledger().timestamp();
+    let mut sorted: Map<(i128, u32), u128> = Map::new(e);
+    for (id, i) in orders.iter().zip(0u32..) {
+        if let Some(order) = load_matching_order(e, id, selling, buying, now) {
+            sorted.set((order.price, i), id);
+        }
+    }
+    sorted.values()
 }
 
 /// Match a taker against a list of maker orders, queueing the fills on the dispatcher.
@@ -168,6 +187,8 @@ pub(crate) fn cross_orders(
         axis.clone(),
         Settlement::Lenient,
     );
+    //the cheapest makers leave the largest surplus
+    let orders = sort_by_price(e, orders, &selling, &buying);
     match_orders(
         e,
         &TradeDirection::Sell,
@@ -175,7 +196,7 @@ pub(crate) fn cross_orders(
         &selling,
         &buying,
         max_exec_price,
-        orders,
+        &orders,
         Some(taker_order.price),
         &mut dispatcher,
     );

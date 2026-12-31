@@ -87,7 +87,7 @@ Arguments
 - `buying` - Token address received by trader
 - `price` - Price limit: minimum `buying` per 1 `selling` for `Sell` orders or maximum `selling` per 1 `buying` for
   `Buy` orders
-- `orders` - Optional list of order IDs to match before creating the order on-chain
+- `orders` - Optional list of order IDs to match before creating the order on-chain, filled best price first
 - `nonce` - Client-chosen nonce for the id of the order created for the remainder
 - `expires` - Expiration timestamp of the order created for the remainder (0 = no expiration), checked for `Limit`
   trades only
@@ -153,7 +153,7 @@ Arguments
 
 - `trader` - Trader address
 - `taker_order_id` - ID of the order that serves as a taker
-- `orders` - List of order IDs to match against
+- `orders` - List of order IDs to match against, filled best price first
 
 Returns
 
@@ -192,9 +192,10 @@ Panics
 
 - If the contract is frozen
 - If `path` is empty or an amount is not positive
+- If the trader cannot receive the last asset of the path (`CannotReceive`)
 - If the contract cannot hold an asset of the path (`IntermediaryCannotReceive`)
 - If the route cannot satisfy the selling/buying amount (`NotFilled`)
-- If the trader cannot pay for the fills, or cannot receive `buying`
+- If the trader cannot pay for the fills
 
 ---
 
@@ -339,19 +340,21 @@ not depend on the ledger state.
 
 The book does not guarantee that an open order is backed: the owner can spend the balance or revoke the allowance at any
 time. A listed order fills only when the maker's backing left covers that fill (one budget shared by the maker's orders
-in list order) and the maker can receive the taker's asset; otherwise it is skipped, left unchanged, and a `skip`
-event names it. The same happens when the maker's transfer fails despite the backing (classic liabilities, reserve, a
-deauthorized trustline). The payment to the maker is never probed: when it fails, whether the taker cannot pay or the
-maker cannot be credited although authorized (e.g. a classic trustline with limit, which `authorized` does not show),
-the call fails with the token's own error, nothing moves and no maker is flagged, the caller leaves that maker out and
-retries. Telling the two apart would take a probe transfer that spends the payer's allowance, and in `crossfill` the
-payer is the order owner, who did not sign the call. A taker who cannot receive the bought asset fails the trade with
-`CannotReceive`. A token whose `transfer` or `transfer_from` answers with anything other than SEP-41's empty result
-fails the call as well - it's impossible to tell whether it moved the tokens. Matching never removes, trims or caps an
-order. Routers should compute the effective depth per maker and asset as `min(balance, allowance)`
-shared across that maker's orders, treat the allowance's `live_until_ledger` as an expiry, check that the maker's line
-for the taker's asset has room for the payment, and use `skip` events to stop proposing orders of makers that fail to
-settle.
+in the order they are filled) and the maker can receive the taker's asset; otherwise it is skipped, left unchanged, and
+a `skip` event names it. The same happens when the maker's transfer fails despite the backing (classic liabilities,
+reserve, a deauthorized trustline). The payment to the maker is never probed: when it fails, whether the taker cannot
+pay or the maker cannot be credited although authorized (e.g. a classic trustline with limit, which `authorized` does
+not show), the call fails with the token's own error, nothing moves and no maker is flagged, the caller leaves that
+maker out and retries. Telling the two apart would take a probe transfer that spends the payer's allowance, and in
+`crossfill` the payer is the order owner, who did not sign the call. A taker who cannot receive the bought asset fails
+the trade with `CannotReceive`; `swap` checks it up front as well, but a full trustline still fails it with the token's
+own error. A token without `authorized` is assumed to accept any receiver; when a token cannot be called at all (it is
+already on the call stack), the call fails instead of flagging a maker. A token whose `transfer` or `transfer_from`
+answers with anything other than SEP-41's empty result fails the call as well - it's impossible to tell whether it moved
+the tokens. Matching never removes, trims or caps an order. Routers should compute the effective depth per maker and
+asset as `min(balance, allowance)` shared across that maker's orders, treat the allowance's `live_until_ledger` as an
+expiry, check that the maker's line for the taker's asset has room for the payment, and use `skip` events to stop
+proposing orders of makers that fail to settle.
 
 ## Rounding
 
@@ -368,6 +371,12 @@ rounding exceeds what the taker accepts: selling into an order buys `floor(amoun
 `ceil(bought × order.price / 10^18)`, or takes the whole order for `ceil(order.amount × order.price / 10^18)` when the
 amount covers it; buying pays `ceil(bought × order.price / 10^18)`. `swap` also bounds the whole route with
 `selling_amount` and `buying_amount`.
+
+`trade`, `crossfill` and every `swap` hop sort the listed orders by their current price and fill the cheapest first
+(equal prices keep the listed order), so an order that became dearer after the quote falls behind the better ones. It is
+still filled when the other listed orders cannot cover the amount, within the price limit or, in a `swap`,
+`selling_amount` and `buying_amount`, so list a few spare orders. Every listed order is read, a spare that does not fill
+included. An order whose backing does not cover its fill is skipped wherever it was listed.
 
 The limit is not enforced on the rounded amounts on purpose: that would refuse a fill at the limit price whenever the
 amounts do not divide exactly, and the 18-decimal inverse of a price is itself rounded, so even exact fills against an
@@ -466,7 +475,7 @@ extend it. Whoever touches an archived order pays for its restoration.
 struct TradeStep {
     /// Asset to buy at this step
     pub asset: Address,
-    /// Maker order ids to match
+    /// Maker order ids to match, filled best price first
     pub orders: Vec<u128>,
 }
 
@@ -589,12 +598,14 @@ struct Config {
 
 The listing fee pays one `track` call, whose amount the oracle splits evenly across the market's listed assets: at 90
 days, a pair with one listed asset gets 90 days of that asset's feed, a pair with both assets listed 45 days of each.
-`listing_min_days` therefore counts asset-days, and the fee is `daily_fee × listing_min_days` whatever the number of
-listed assets. A later change of the oracle's own daily fee is picked up by the next `set_oracle` or
-`set_listing_min_days`. With `listing_min_days` at zero the listing fee is zero and `subsidize` opens a market for any
-positive amount, burning only what it is given; a zero or negative amount is `InvalidAmount` in every case. Price feed
-access is bought per asset, so a market whose assets other markets already provision can value its orders right away;
-one whose assets nobody provisions needs a subsidy before its orders can be valued.
+The oracle's own base asset (USDC on mainnet) counts like any other listed asset: its feed never expires, so its share
+buys no access, but opening a market costs the same for every pair. `listing_min_days` therefore counts asset-days, and
+the fee is `daily_fee × listing_min_days` whatever the number of listed assets. A later change of the oracle's own daily
+fee is picked up by the next `set_oracle` or `set_listing_min_days`. With `listing_min_days` at zero the listing fee is
+zero and `subsidize` opens a market for any positive amount, burning only what it is given; a zero or negative amount is
+`InvalidAmount` in every case. Price feed access is provisioned per asset, so a market whose assets other markets already
+track can value its orders right away; one whose assets nobody provisions needs a subsidy before its orders can be
+valued.
 
 Prices are cached per asset together with the decimals of the oracle that quoted them. A quote dated after the ledger
 close time would never age, so it is ignored and the previous price stays. After `set_oracle` the cached prices keep

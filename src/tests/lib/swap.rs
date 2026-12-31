@@ -1,11 +1,13 @@
 use super::setup::{
     actor, approve, assert_no_custody, assert_trades_match_balances, authorize, balance, balances,
-    code, fake_asset, fake_asset_auth_required, fund, list_asset, register_axis, setup_test,
-    store_order, try_trade, UNIT_PRICE,
+    code, eur_book, fake_asset, fake_asset_auth_required, fund, list_asset, order_update,
+    register_axis, setup_test, store_order, try_trade, update_one, UNIT_PRICE,
 };
 use crate::events::{SwapEvent, TradeEvent};
+use crate::math::{MAX_PRICE, MIN_PRICE};
 use crate::order::{OrderKind, TradeDirection};
-use crate::{orderbook::PRECISION, trade::TradeStep, AxisClient};
+use crate::orderbook::{sort_by_price, PRECISION};
+use crate::{trade::TradeStep, AxisClient};
 use soroban_sdk::testutils::Events as _;
 use soroban_sdk::{token, Address, Env, Event, Vec};
 
@@ -857,4 +859,154 @@ fn test_swap_closed_loop_kills_and_moves_nothing() {
     assert_eq!(swap(TradeDirection::Sell, 1000, 1280), Some(10));
     assert_eq!(balances(&e, &accounts, &assets), before);
     assert_eq!(l.client.order(&l.orders[0]).unwrap().amount, 1000);
+}
+
+fn single_hop(e: &Env, asset: &Address, orders: &[u128]) -> Vec<TradeStep> {
+    Vec::from_array(
+        e,
+        [TradeStep {
+            asset: asset.clone(),
+            orders: Vec::from_slice(e, orders),
+        }],
+    )
+}
+
+#[test]
+fn test_swap_fills_the_best_price_first_whatever_the_listed_order() {
+    // 1000 EUR at 3 USD listed ahead of 1000 EUR at 1 USD: the cheap order covers the whole swap.
+    // Filled in the listed order, the route would get a third of it
+    for direction in [TradeDirection::Sell, TradeDirection::Buy] {
+        let (e, trader, _, usd, eur) = setup_test();
+        let client = AxisClient::new(&e, &register_axis(&e));
+        let book = [(1000, 3 * PRECISION), (1000, PRECISION)];
+        let (_, ids) = eur_book(&client, &trader, &usd, &eur, &book);
+        let (expensive, cheap) = (ids.get_unchecked(0), ids.get_unchecked(1));
+
+        let path = single_hop(&e, &eur, &[expensive, cheap]);
+        assert_eq!(
+            client.swap(&direction, &trader, &usd, &1000, &1000, &path, &None),
+            (1000, 1000)
+        );
+        assert_eq!(client.order(&expensive).unwrap().amount, 1000);
+        assert!(client.order(&cheap).is_none());
+        assert_no_custody(&e, &client.address, &[&usd, &eur]);
+    }
+}
+
+#[test]
+fn test_swap_passes_over_an_order_repriced_after_the_quote() {
+    // The best order of the quote, 10 EUR at 0.9 USD, is repriced to 11 USD while the swap is
+    // signed. The swap tolerates 1%, enough to pay for it, but the order moved behind the deep
+    // one, which has room for the whole swap
+    for (direction, sell_limit, buy_limit) in [
+        (TradeDirection::Sell, 10_000, 9_900),
+        (TradeDirection::Buy, 10_100, 10_000),
+    ] {
+        let (e, trader, _, usd, eur) = setup_test();
+        let client = AxisClient::new(&e, &register_axis(&e));
+        let book = [(10, 9 * PRECISION / 10), (50_000, PRECISION)];
+        let (makers, ids) = eur_book(&client, &trader, &usd, &eur, &book);
+        let (bait, deep) = (ids.get_unchecked(0), ids.get_unchecked(1));
+        let baiter = makers.get_unchecked(0);
+        update_one(&client, &baiter, order_update(bait, 10, 11 * PRECISION));
+
+        let path = single_hop(&e, &eur, &[bait, deep]);
+        assert_eq!(
+            client.swap(
+                &direction,
+                &trader,
+                &usd,
+                &sell_limit,
+                &buy_limit,
+                &path,
+                &None
+            ),
+            (10_000, 10_000)
+        );
+        assert_eq!(balance(&e, &usd, &baiter), 0);
+        assert_eq!(client.order(&bait).unwrap().amount, 10);
+    }
+}
+
+#[test]
+fn test_swap_sorts_every_hop() {
+    // USD -> EUR -> GBP with the worse order listed first in both hops
+    let (e, trader, issuer, usd, eur) = setup_test();
+    let gbp = fake_asset(&e, &issuer);
+    let client = AxisClient::new(&e, &register_axis(&e));
+    let book = [(1000, 2 * PRECISION), (1000, PRECISION)];
+    let (_, eur_ids) = eur_book(&client, &trader, &usd, &eur, &book);
+    let (_, gbp_ids) = eur_book(&client, &trader, &eur, &gbp, &book);
+    let path = Vec::from_array(
+        &e,
+        [
+            TradeStep {
+                asset: eur.clone(),
+                orders: eur_ids.clone(),
+            },
+            TradeStep {
+                asset: gbp.clone(),
+                orders: gbp_ids.clone(),
+            },
+        ],
+    );
+    assert_eq!(
+        client.swap(
+            &TradeDirection::Sell,
+            &trader,
+            &usd,
+            &1000,
+            &1000,
+            &path,
+            &None
+        ),
+        (1000, 1000)
+    );
+    for worse in [eur_ids.get_unchecked(0), gbp_ids.get_unchecked(0)] {
+        assert_eq!(client.order(&worse).unwrap().amount, 1000);
+    }
+    assert_no_custody(&e, &client.address, &[&usd, &eur, &gbp]);
+}
+
+#[test]
+fn test_sort_by_price() {
+    // cheapest first over the whole price range, equal prices in the listed order; an unknown id
+    // and an order of the opposite side of the market are left out
+    let (e, trader, _, usd, eur) = setup_test();
+    let client = AxisClient::new(&e, &register_axis(&e));
+    let one = PRECISION;
+    let (makers, ids) = eur_book(
+        &client,
+        &trader,
+        &usd,
+        &eur,
+        &[(1000, one), (1000, 2 * one), (1000, one), (1000, 3 * one)],
+    );
+    let id = |i: u32| ids.get_unchecked(i);
+    // the extremes: 10^16 EUR at the lowest price are worth 1 USD, 1 EUR at the highest 10^16 USD
+    let (lowest, highest) = (makers.get_unchecked(1), makers.get_unchecked(3));
+    fund(&e, &eur, &client.address, &lowest, PRECISION);
+    update_one(
+        &client,
+        &lowest,
+        order_update(id(1), PRECISION / 100, MIN_PRICE),
+    );
+    update_one(&client, &highest, order_update(id(3), 1, MAX_PRICE));
+    fund(&e, &usd, &client.address, &trader, 1000);
+    let opposite = store_order(&client, &trader, 1000, &usd, &eur, PRECISION);
+
+    let sort = |listed: &[u128]| {
+        e.as_contract(&client.address, || {
+            sort_by_price(&e, &Vec::from_slice(&e, listed), &usd, &eur)
+        })
+    };
+    assert_eq!(
+        sort(&[id(3), 42, id(2), id(0), opposite, id(1)]),
+        Vec::from_array(&e, [id(1), id(2), id(0), id(3)])
+    );
+    assert_eq!(
+        sort(&[id(0), id(1), id(2), id(3)]),
+        Vec::from_array(&e, [id(1), id(0), id(2), id(3)])
+    );
+    assert!(sort(&[]).is_empty());
 }

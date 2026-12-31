@@ -448,3 +448,24 @@ pub fn setup_test() -> (Env, Address, Address, Address, Address) {
     log!(&e, "setup | USD: {}, EUR: {}", shorten(&usd), shorten(&eur));
     (e, trader, issuer, usd, eur)
 }
+
+/// EUR makers for the price ordering tests: one order of `amount` EUR per price, each from its own
+/// maker, and a trader holding 100,000 USD. Returns the makers and their orders
+pub fn eur_book(
+    client: &AxisClient,
+    trader: &Address,
+    usd: &Address,
+    eur: &Address,
+    orders: &[(i128, i128)],
+) -> (Vec<Address>, Vec<u128>) {
+    let e = &client.env;
+    let (mut makers, mut ids) = (Vec::new(e), Vec::new(e));
+    for (amount, price) in orders {
+        let maker = actor(e);
+        fund(e, eur, &client.address, &maker, *amount);
+        ids.push_back(store_order(client, &maker, *amount, eur, usd, *price));
+        makers.push_back(maker);
+    }
+    fund(e, usd, &client.address, trader, 100_000);
+    (makers, ids)
+}
