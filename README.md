@@ -721,12 +721,19 @@ Data: `Config` - the configuration after the call
 
 ## Limits
 
-The per-transaction contract event cap (16,384 bytes) is the major limitation: a fill costs about 792 bytes of events
-(one `trade` event and two token `transfer` events), plus one `transfer` per trade forwarding the makers' assets from
-the contract to the taker, so a single `trade` can cross up to 20 maker orders from distinct makers. A skipped order
-adds an 84-byte `skip` event: 20 fills leave room for 3 skipped orders, so routers budget listed orders, not only fills.
-An `update` batch can hold about 110 orders (modified or removed). Write entries limit results in the max orders cap of
-about 49 orders per trade.
+The per-transaction contract event cap (16,384 bytes) is the major limitation. The value a call returns counts towards it
+as well. Between classic accounts a fill costs about 820 bytes of events (one `trade` event and two token `transfer`
+events, 836 bytes with 12-character asset codes), and every trade adds one `transfer` forwarding the makers' assets from
+the contract to the taker.
+
+- **18 maker orders** from distinct makers fit in a `trade`, a `swap` (all hops together) or a `crossfill`, whatever the
+  call carries: an inline approval, a stored remainder, a surplus, long asset codes. A nineteenth fits only in some
+  calls, so do not rely on it.
+- **5 skipped orders** fit on top of 18 fills. Each one adds an 84-byte `skip` event, so routers budget listed orders,
+  not only fills.
+- **97 orders** (modified or removed) fit in an `update`, 95 with one approval and 94 with two.
+
+`src/tests/lib/limits.rs` pins these numbers. The write entries limit alone would allow about 49 orders per trade.
 
 Every `trade` and `swap` writes the contract's own balance of the asset it buys (and of every hop asset of a `swap`), so
 trades buying the same asset share that ledger entry and cannot run in parallel. A `swap` forwards what its last hop

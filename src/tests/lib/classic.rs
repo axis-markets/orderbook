@@ -23,7 +23,7 @@ use soroban_sdk::{token, xdr, Address, Env, Event, TryFromVal, Vec};
 use std::rc::Rc;
 
 /// One XLM in stroops
-const XLM: i64 = 10_000_000;
+pub(super) const XLM: i64 = 10_000_000;
 /// Base reserve of the test ledger: 0.5 XLM, as on mainnet
 const BASE_RESERVE: u32 = 5_000_000;
 /// Trustline flag of a holder the issuer authorized
@@ -36,8 +36,8 @@ const BALANCE_ERROR: u32 = 10;
 static SEED: AtomicU64 = AtomicU64::new(1);
 
 /// A Stellar asset: its token contract and the classic asset the trustlines refer to
-struct Token {
-    address: Address,
+pub(super) struct Token {
+    pub(super) address: Address,
     asset: xdr::Asset,
 }
 
@@ -64,7 +64,7 @@ fn line(balance: i64) -> Line {
 
 /// Test ledger with a base reserve, the oracle and the AXIS contract. Returns the contract and
 /// the address that administers the test assets
-fn setup() -> (Env, Address, Address) {
+pub(super) fn setup() -> (Env, Address, Address) {
     let e = Env::default();
     e.mock_all_auths();
     e.ledger().set_timestamp(START_TIMESTAMP);
@@ -88,7 +88,7 @@ fn put_entry(e: &Env, key: xdr::LedgerKey, data: xdr::LedgerEntryData) {
 }
 
 /// Deploy the token contract of a classic asset and list it on the oracle at unit price
-fn deploy(e: &Env, asset: xdr::Asset) -> Token {
+pub(super) fn deploy(e: &Env, asset: xdr::Asset) -> Token {
     let create = xdr::HostFunction::CreateContract(xdr::CreateContractArgs {
         contract_id_preimage: xdr::ContractIdPreimage::Asset(asset.clone()),
         executable: xdr::ContractExecutable::StellarAsset,
@@ -131,7 +131,7 @@ fn new_account_id() -> xdr::AccountId {
     xdr::AccountId(xdr::PublicKey::PublicKeyTypeEd25519(xdr::Uint256(key)))
 }
 
-fn account_id(account: &Address) -> xdr::AccountId {
+pub(super) fn account_id(account: &Address) -> xdr::AccountId {
     match xdr::ScAddress::from(account) {
         xdr::ScAddress::Account(id) => id,
         other => panic!("not a classic account: {:?}", other),
@@ -184,7 +184,7 @@ fn set_account(e: &Env, account: &Address, xlm: i64, sub_entries: u32, selling: 
 
 /// A new classic account holding `xlm` stroops, with `sub_entries` entries counted towards the
 /// reserve
-fn classic_account(e: &Env, xlm: i64, sub_entries: u32) -> Address {
+pub(super) fn classic_account(e: &Env, xlm: i64, sub_entries: u32) -> Address {
     let account = address_of(e, &new_account_id());
     set_account(e, &account, xlm, sub_entries, 0);
     account
@@ -228,7 +228,7 @@ fn set_line(e: &Env, account: &Address, token: &Token, line: Line) {
 
 /// A classic account with 100 XLM holding `amount` of `holds` and an empty trustline for
 /// `receives`, both spendable by the contract
-fn classic_trader(
+pub(super) fn classic_trader(
     e: &Env,
     axis: &Address,
     holds: &Token,

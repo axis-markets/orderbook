@@ -22,7 +22,7 @@ use crate::order::{OrderKind, TradeDirection};
 use crate::trade::TradeStep;
 use crate::{orderbook::PRECISION, AxisClient};
 use soroban_sdk::xdr::ToXdr;
-use soroban_sdk::{Address, Env, Val, Vec};
+use soroban_sdk::{Address, Env, IntoVal, Val, Vec};
 use test_case::test_case;
 
 // ---- current mainnet limits (Stellar mainnet, protocol 23+, after SLP-0004/0005) ----------
@@ -30,12 +30,16 @@ pub const TX_INSTRUCTIONS: i64 = 400_000_000;
 pub const TX_FOOTPRINT_ENTRIES: u32 = 400;
 pub const TX_WRITE_ENTRIES: u32 = 200;
 pub const TX_WRITE_BYTES: u32 = 132_096;
+/// Contract events and the return value of the call together
 pub const TX_EVENT_BYTES: u32 = 16_384;
 
-/// Largest number of maker orders one `Fill` trade can cross under the event-size cap with the
-/// current event layout. Derived from the `fill_n` probes (docs/03); pinned by the
-/// `fill MAX_FILLS` case below.
-pub const MAX_FILLS: u32 = 20;
+/// Largest number of maker orders any call can settle under the event-size cap with the current
+/// event layout, whatever its asset codes, approval and remainder. The calls that decide it trade
+/// between classic accounts, whose token events are larger than the ones measured here, so it is
+/// pinned in `limits.rs`.
+pub const MAX_FILLS: u32 = 18;
+/// Listed orders that can be skipped with a `skip` event on top of `MAX_FILLS` fills
+pub const MAX_SKIPS: u32 = 5;
 
 const ORDER_AMOUNT: i128 = 1_000_000;
 
@@ -62,6 +66,8 @@ struct Usage {
     writes: u32,
     write_bytes: u32,
     event_bytes: u32,
+    /// XDR size of the value the call returned, counted towards the event cap
+    return_bytes: u32,
     instructions: i64,
     /// Bytes of persistent entries created (or restored) by the call, recovered from
     /// `persistent_rent_ledger_bytes / MIN_PERSISTENT_TTL`.
@@ -74,25 +80,26 @@ impl Usage {
         self.reads + self.writes <= TX_FOOTPRINT_ENTRIES
             && self.writes <= TX_WRITE_ENTRIES
             && self.write_bytes <= TX_WRITE_BYTES
-            && self.event_bytes <= TX_EVENT_BYTES
+            && self.event_bytes + self.return_bytes <= TX_EVENT_BYTES
             && self.instructions <= TX_INSTRUCTIONS
     }
 }
 
-/// Read the metering of the last top-level invocation and print one table row.
-fn measure(e: &Env, name: &str) -> Usage {
+/// Read the metering of the last top-level invocation, which returned `ret`, and print one table row.
+fn measure(e: &Env, name: &str, ret: impl IntoVal<Env, Val>) -> Usage {
     let r = e.cost_estimate().resources();
     let u = Usage {
         reads: r.memory_read_entries,
         writes: r.write_entries,
         write_bytes: r.write_bytes,
         event_bytes: r.contract_events_size_bytes,
+        return_bytes: ret.into_val(e).to_xdr(e).len(),
         instructions: r.instructions,
         rent_entry_bytes: r.persistent_rent_ledger_bytes / MIN_PERSISTENT_TTL as i64,
         rent_bumps: r.persistent_entry_rent_bumps,
     };
     std::println!(
-        "RES| {} | {} | {} | {} | {} | {} | {} | {} |",
+        "RES| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
         name,
         u.reads,
         u.writes,
@@ -100,7 +107,8 @@ fn measure(e: &Env, name: &str) -> Usage {
         u.event_bytes,
         u.instructions,
         u.rent_entry_bytes,
-        u.rent_bumps
+        u.rent_bumps,
+        u.return_bytes
     );
     u
 }
@@ -195,7 +203,11 @@ fn gate_existing_order_sell_limit() {
     let (client, contract, _, _) = seed_book(&e, &usd, &eur, 1, true);
     fund(&e, &usd, &contract, &trader, ORDER_AMOUNT);
     let id = store_order(&client, &trader, ORDER_AMOUNT, &usd, &eur, PRECISION);
-    let u = measure(&e, "trade Sell Limit, store only (new order)");
+    let u = measure(
+        &e,
+        "trade Sell Limit, store only (new order)",
+        (0i128, 0i128, Some(id)),
+    );
     // Size of the stored order value (ScVal XDR) vs the full ledger entry the rent is charged on.
     let value_xdr = e.as_contract(&contract, || {
         let o: Vec<Val> = e.storage().persistent().get(&id).unwrap();
@@ -219,7 +231,7 @@ fn gate_open_order_buy_limit() {
     // One USD-selling order already exists, so the market exists and the USD price is cached.
     let (client, contract, _, _) = seed_book(&e, &usd, &eur, 1, true);
     fund(&e, &usd, &contract, &trader, ORDER_AMOUNT);
-    trade(
+    let ret = trade(
         &client,
         TradeDirection::Buy,
         OrderKind::Limit,
@@ -230,7 +242,7 @@ fn gate_open_order_buy_limit() {
         PRECISION,
         &no_orders(&e),
     );
-    let u = measure(&e, "trade Buy Limit, create only (new order)");
+    let u = measure(&e, "trade Buy Limit, create only (new order)", ret);
     gate(&u, 3, 600, 320);
 }
 
@@ -244,8 +256,12 @@ fn measure_subsidize_new_market() {
     let contract = register_axis(&e);
     let client = AxisClient::new(&e, &contract);
     // the listing fee opens the market, the other half of the amount is a subsidy on top
-    client.subsidize(&trader, &usd, &gbp, &(2 * MARKET_LISTING_FEE));
-    let u = measure(&e, "subsidize, new market (two tracks, two price fetches)");
+    let ret = client.subsidize(&trader, &usd, &gbp, &(2 * MARKET_LISTING_FEE));
+    let u = measure(
+        &e,
+        "subsidize, new market (two tracks, two price fetches)",
+        ret,
+    );
     gate(&u, 8, 3_400, 560);
 }
 
@@ -257,8 +273,8 @@ fn measure_requote() {
     advance(&e, 3600);
     set_price(&e, &usd, UNIT_PRICE);
     set_price(&e, &eur, UNIT_PRICE);
-    client.requote(&usd, &eur);
-    let u = measure(&e, "requote (two price fetches)");
+    let ret = client.requote(&usd, &eur);
+    let u = measure(&e, "requote (two price fetches)", ret);
     gate(&u, 4, 2_200, 200);
 }
 
@@ -269,8 +285,8 @@ fn measure_requote_without_news() {
     // A second keeper call in the same round: the oracle has nothing new and the listing is
     // unchanged, so the contract writes nothing: the one write left is the mock oracle's
     // instance entry, where it counts its own calls
-    client.requote(&usd, &eur);
-    let u = measure(&e, "requote, nothing new (read-only)");
+    let ret = client.requote(&usd, &eur);
+    let u = measure(&e, "requote, nothing new (read-only)", ret);
     gate(&u, 1, 1_200, 200);
 }
 
@@ -278,8 +294,8 @@ fn measure_requote_without_news() {
 fn measure_subsidize() {
     let (e, trader, _, usd, eur) = gate_env();
     let (client, _, _, _) = seed_book(&e, &usd, &eur, 1, true);
-    client.subsidize(&trader, &usd, &eur, &MARKET_LISTING_FEE);
-    let u = measure(&e, "subsidize, existing market (two price fetches)");
+    let ret = client.subsidize(&trader, &usd, &eur, &MARKET_LISTING_FEE);
+    let u = measure(&e, "subsidize, existing market (two price fetches)", ret);
     gate(&u, 6, 2_600, 440);
 }
 
@@ -298,7 +314,11 @@ fn measure_remove_n(n: u32, gated: bool) {
     }
     let removed = client.update(&makers[0], &removals, &no_approvals(&e));
     assert_eq!(removed.len(), n);
-    let u = measure(&e, &std::format!("update: remove {} orders (one owner)", n));
+    let u = measure(
+        &e,
+        &std::format!("update: remove {} orders (one owner)", n),
+        removed,
+    );
     assert_eq!(u.rent_entry_bytes, 0, "a removal creates nothing");
     if gated {
         assert!(u.within_tx_limits(), "{:?}", u);
@@ -316,7 +336,11 @@ fn gate_update_n(n: u32) {
     }
     let updated = client.update(&makers[0], &updates, &no_approvals(&e));
     assert_eq!(updated.len(), n);
-    let u = measure(&e, &std::format!("update {} orders (one owner)", n));
+    let u = measure(
+        &e,
+        &std::format!("update {} orders (one owner)", n),
+        updated,
+    );
     assert!(u.within_tx_limits(), "{:?}", u);
 }
 
@@ -325,7 +349,6 @@ fn gate_update_n(n: u32) {
 #[test_case(1, true; "fill 1")]
 #[test_case(8, true; "fill 8")]
 #[test_case(MAX_FILLS, true; "fill MAX_FILLS")]
-#[test_case(MAX_FILLS + 1, false; "fill MAX_FILLS+1 (probe, expected over the event cap)")]
 #[test_case(24, false; "fill 24 (probe)")]
 #[test_case(32, false; "fill 32 (probe)")]
 fn measure_fill_n_distinct_makers(n: u32, gated: bool) {
@@ -338,17 +361,12 @@ fn measure_fill_n_distinct_makers(n: u32, gated: bool) {
     let u = measure(
         &e,
         &std::format!("trade Fill crossing {} orders, {} makers", n, n),
+        (sold, bought, id),
     );
     // A pure fill creates no order entry; the only rent is first-time SAC balance entries of
     // the counterparties (each maker receives USD for the first time here).
     if gated {
         assert!(u.within_tx_limits(), "{:?}", u);
-    } else if n == MAX_FILLS + 1 {
-        assert!(
-            u.event_bytes > TX_EVENT_BYTES,
-            "MAX_FILLS is stale: {:?}",
-            u
-        );
     }
 }
 
@@ -356,8 +374,8 @@ fn measure_fill_n_distinct_makers(n: u32, gated: bool) {
 fn gate_fill_8_single_maker() {
     let (e, taker, _, usd, eur) = gate_env();
     let (client, _, _, ids) = seed_book(&e, &eur, &usd, 8, false);
-    take(&e, &client, &taker, &usd, &eur, OrderKind::Fill, 8, 0, &ids);
-    let u = measure(&e, "trade Fill crossing 8 orders, 1 maker");
+    let ret = take(&e, &client, &taker, &usd, &eur, OrderKind::Fill, 8, 0, &ids);
+    let u = measure(&e, "trade Fill crossing 8 orders, 1 maker", ret);
     assert!(u.within_tx_limits(), "{:?}", u);
 }
 
@@ -365,7 +383,7 @@ fn gate_fill_8_single_maker() {
 fn gate_fill_8_and_create_order() {
     let (e, taker, _, usd, eur) = gate_env();
     let (client, _, _, ids) = seed_book(&e, &eur, &usd, 8, true);
-    let (_, _, id) = take(
+    let ret = take(
         &e,
         &client,
         &taker,
@@ -376,10 +394,11 @@ fn gate_fill_8_and_create_order() {
         ORDER_AMOUNT,
         &ids,
     );
-    assert!(id.is_some(), "remainder must be stored");
+    assert!(ret.2.is_some(), "remainder must be stored");
     let u = measure(
         &e,
         "trade Limit crossing 8 orders + remainder order created",
+        ret,
     );
     assert!(u.within_tx_limits(), "{:?}", u);
 }
@@ -393,9 +412,9 @@ fn gate_fill_8_unbacked_makers() {
     for maker in makers.iter() {
         super::setup::approve(&e, &eur, &contract, maker, 0);
     }
-    let (sold, _, _) = take(&e, &client, &taker, &usd, &eur, OrderKind::Fill, 8, 0, &ids);
-    assert_eq!(sold, 0);
-    let u = measure(&e, "trade Fill over 8 unbacked orders (all skipped)");
+    let ret = take(&e, &client, &taker, &usd, &eur, OrderKind::Fill, 8, 0, &ids);
+    assert_eq!(ret.0, 0);
+    let u = measure(&e, "trade Fill over 8 unbacked orders (all skipped)", ret);
     assert!(u.within_tx_limits(), "{:?}", u);
 }
 
@@ -448,6 +467,7 @@ fn gate_swap(hops: u32, per_hop: u32, direction: TradeDirection) {
     let u = measure(
         &e,
         &std::format!("swap {:?} {} hops x {} orders", direction, hops, per_hop),
+        (sold, bought),
     );
     assert!(u.within_tx_limits(), "{:?}", u);
 }
@@ -481,6 +501,7 @@ fn gate_crossfill_8() {
     let u = measure(
         &e,
         "crossfill crossing 8 maker orders (cranker holds nothing)",
+        (sold, bought, profit),
     );
     assert!(u.within_tx_limits(), "{:?}", u);
 }
@@ -503,22 +524,22 @@ fn crossfill_cranker_sorting_before_contract_needs_no_float() {
 fn measure_views() {
     let (e, _, _, usd, eur) = gate_env();
     let (client, _, _, ids) = seed_book(&e, &eur, &usd, 1, true);
-    client.order(&ids.get(0).unwrap());
-    let u = measure(&e, "order (view)");
+    let ret = client.order(&ids.get(0).unwrap());
+    let u = measure(&e, "order (view)", ret);
     assert_eq!(u.writes, 0);
 }
 
 #[test]
 fn gate_fill_max_fills_with_skipped_orders() {
-    // MAX_FILLS fills plus 3 listed makers without an allowance: each skipped order adds a
+    // MAX_FILLS fills plus MAX_SKIPS listed makers without an allowance: each skipped order adds a
     // `skip` event, which the event cap has to absorb on top of the fills
     let (e, taker, _, usd, eur) = gate_env();
-    let skipped = 3;
+    let skipped = MAX_SKIPS;
     let (client, contract, makers, ids) = seed_book(&e, &eur, &usd, MAX_FILLS + skipped, true);
     for maker in makers.iter().take(skipped as usize) {
         super::setup::approve(&e, &eur, &contract, maker, 0);
     }
-    let (sold, _, _) = take(
+    let ret = take(
         &e,
         &client,
         &taker,
@@ -529,7 +550,7 @@ fn gate_fill_max_fills_with_skipped_orders() {
         0,
         &ids,
     );
-    assert_eq!(sold, MAX_FILLS as i128 * ORDER_AMOUNT);
+    assert_eq!(ret.0, MAX_FILLS as i128 * ORDER_AMOUNT);
     let u = measure(
         &e,
         &std::format!(
@@ -537,6 +558,7 @@ fn gate_fill_max_fills_with_skipped_orders() {
             MAX_FILLS,
             skipped
         ),
+        ret,
     );
     assert!(u.within_tx_limits(), "{:?}", u);
 }
@@ -608,6 +630,7 @@ fn gate_fill_n_custom_token(n: u32, makers_sell: bool) {
             n,
             side
         ),
+        (sold, bought, None::<u128>),
     );
     assert!(u.within_tx_limits(), "{:?}", u);
 }
